@@ -9,6 +9,12 @@ services:
       # 慢读开关也可用管理接口在运行期切换：POST /admin/slow-read
       SLOW_READ_ENABLED: "false"
       SLOW_READ_SECONDS: "1.5"
+      # /alarms/by-idc/{idc} 底表按行数分批读（每个 RecordBatch 最大行数），
+      # 同时约束每批明细组装内存；请求也可用 ?batch_rows=N 临时覆盖。
+      QUERY_BATCH_ROWS: "2000"
+      # 明细外部归并排序的本地暂存盘目录（容器可写层 /tmp，请求结束自动清理）；
+      # 留空则使用系统临时目录。
+      QUERY_TMP_DIR: /tmp/idc-query-spill
     volumes:
       - alert-store:/data/store
     healthcheck:

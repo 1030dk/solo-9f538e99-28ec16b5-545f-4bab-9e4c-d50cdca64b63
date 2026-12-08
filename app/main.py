@@ -30,11 +30,15 @@ from .storage import (
 
 app = FastAPI(
     title="机房告警查询 API",
-    version="1.0.0",
+    version="1.1.0",
     description=(
         "Parquet 底表按机房分行组；机房更正与撤警以增量 Parquet 另存为不可变版本。"
         "每个告警号以查询版本里最后一次变更为准；统计值排除的行组不读正文，"
-        "正文读取失败则整次报错。"
+        "正文读取失败则整次报错。\n\n"
+        "`GET /alarms/by-idc/{idc}` 的底表正文按 `QUERY_BATCH_ROWS`（默认 2000，"
+        "可用 `batch_rows` 查询参数覆盖）分批读取，每批明细过滤组装后 spill 到请求"
+        "专属临时目录并按 `alarm_id` 外部归并排序；读盘/暂存失败整次 500，请求结束"
+        "自动清理临时文件。`read_report` 含实际行组记账与分批/spill 记账。"
     ),
 )
 
@@ -60,6 +64,8 @@ def root():
         "store_root": store.root,
         "active_version": store.get_active_version_name(),
         "slow_read_enabled": store.reader.slow_enabled,
+        "query_batch_rows": store.reader.config.query_batch_rows,
+        "query_tmp_dir": store.reader.config.query_tmp_dir or "<system-temp>",
     }
 
 
@@ -79,9 +85,30 @@ def query_by_idc(
     version: Optional[str] = Query(
         default=None, description="指定查询版本；缺省用当前活动版本。受理后即固定，不受后续发布影响。"
     ),
+    batch_rows: Optional[int] = Query(
+        default=None,
+        ge=1,
+        le=10_000_000,
+        description="底表按多少行一批读取（同时约束明细组装内存）；"
+        "缺省用环境变量 QUERY_BATCH_ROWS（默认 2000）。结果仍按 alarm_id 全局排序。",
+    ),
+    read_batch_rows: Optional[int] = Query(
+        default=None, ge=1, le=10_000_000, include_in_schema=False,
+        description="batch_rows 的兼容别名",
+    ),
+    batch_size: Optional[int] = Query(
+        default=None,
+        ge=1,
+        le=10_000_000,
+        include_in_schema=False,
+        description="batch_rows 的兼容别名",
+    ),
 ):
     view = store.get_view(version)  # 受理时固定版本视图
-    return view.query_idc(idc)
+    override = batch_rows if batch_rows is not None else (
+        read_batch_rows if read_batch_rows is not None else batch_size
+    )
+    return view.query_idc(idc, batch_rows=override)
 
 
 @app.get(

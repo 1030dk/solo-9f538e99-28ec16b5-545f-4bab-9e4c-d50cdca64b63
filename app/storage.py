@@ -23,9 +23,9 @@ import json
 import os
 import threading
 import time
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from datetime import datetime, timezone
-from typing import Any, Dict, List, Optional, Set, Tuple
+from typing import Any, Dict, Iterator, List, Optional, Set, Tuple
 
 import pyarrow as pa
 import pyarrow.parquet as pq
@@ -93,15 +93,42 @@ class ReadController:
     def slow_seconds(self) -> float:
         return self._cfg.slow_read_seconds
 
+    @property
+    def config(self) -> Settings:
+        """当前生效配置（运行期切换慢读/分批参数后也反映最新值）。"""
+        return self._cfg
+
     def update_slow(self, enabled: Optional[bool], seconds: Optional[float]) -> Tuple[bool, float]:
         with self._lock:
-            if enabled is not None or seconds is not None:
-                self._cfg = Settings(
-                    store_root=self._cfg.store_root,
-                    slow_read_enabled=self._cfg.slow_read_enabled if enabled is None else enabled,
-                    slow_read_seconds=self._cfg.slow_read_seconds if seconds is None else seconds,
-                )
+            self._cfg = replace(
+                self._cfg,
+                slow_read_enabled=self._cfg.slow_read_enabled if enabled is None else enabled,
+                slow_read_seconds=self._cfg.slow_read_seconds if seconds is None else seconds,
+            )
             return self._cfg.slow_read_enabled, self._cfg.slow_read_seconds
+
+    def update_query_config(
+        self,
+        *,
+        batch_rows: Optional[int] = None,
+        tmp_dir: Optional[str] = None,
+    ) -> None:
+        """运行期覆盖分批行数 / 暂存目录（主要供测试与运维调参）。"""
+        with self._lock:
+            self._cfg = replace(
+                self._cfg,
+                query_batch_rows=self._cfg.query_batch_rows if batch_rows is None else batch_rows,
+                query_tmp_dir=self._cfg.query_tmp_dir if tmp_dir is None else tmp_dir,
+            )
+
+    def reset_query_config(self) -> None:
+        """恢复为进程启动时环境变量给出的查询配置。"""
+        with self._lock:
+            self._cfg = replace(
+                self._cfg,
+                query_batch_rows=settings.query_batch_rows,
+                query_tmp_dir=settings.query_tmp_dir,
+            )
 
     def inject_failure(self, row_groups: List[int]) -> None:
         with self._lock:
@@ -111,14 +138,8 @@ class ReadController:
         with self._lock:
             self._fail_row_groups.clear()
 
-    def read_row_group(
-        self,
-        pf: pq.ParquetFile,
-        row_group: int,
-        *,
-        columns: Optional[List[str]] = None,
-    ) -> pa.Table:
-        """读取单个行组正文。失败时抛 StoreError，由调用方整次失败处理。"""
+    def _row_group_fault_and_slow(self, row_group: int) -> None:
+        """行组级故障注入判定 + 每行组一次的慢读睡眠。"""
         with self._lock:
             should_fail = row_group in self._fail_row_groups
             slow_enabled = self._cfg.slow_read_enabled
@@ -127,10 +148,50 @@ class ReadController:
             raise StoreError(f"注入的读取失败：底表行组 {row_group} 正文不可读")
         if slow_enabled and slow_seconds > 0:
             time.sleep(slow_seconds)
+
+    def read_row_group(
+        self,
+        pf: pq.ParquetFile,
+        row_group: int,
+        *,
+        columns: Optional[List[str]] = None,
+    ) -> pa.Table:
+        """读取单个行组正文。失败时抛 StoreError，由调用方整次失败处理。"""
+        self._row_group_fault_and_slow(row_group)
         try:
             return pf.read_row_group(row_group, columns=columns)
         except Exception as exc:  # pragma: no cover - 兜底真实 IO/损坏错误
             raise StoreError(f"底表行组 {row_group} 正文读取失败：{exc}") from exc
+
+    def iter_row_group_batches(
+        self,
+        pf: pq.ParquetFile,
+        row_group: int,
+        *,
+        batch_rows: int,
+        columns: Optional[List[str]] = None,
+    ) -> Iterator[pa.RecordBatch]:
+        """按 ``batch_rows`` 行一批切分读取单个行组正文，逐批 yield。
+
+        与 :meth:`read_row_group` 共用同一套行组级故障注入与慢读语义：
+        故障在该行为组首批读取前抛出；慢读每个行组只睡眠一次（保持演示时序）。
+        调用方每次只应持有一个批次，从而把正文读取/组装的内存压到批大小量级。
+        """
+        if batch_rows < 1:
+            raise StoreError(f"分批行数必须为正整数，实际：{batch_rows}")
+        self._row_group_fault_and_slow(row_group)
+        try:
+            reader = pf.iter_batches(
+                batch_size=batch_rows,
+                row_groups=[row_group],
+                columns=columns,
+            )
+            for batch in reader:
+                yield batch
+        except StoreError:
+            raise
+        except Exception as exc:  # 兜底真实 IO/损坏错误
+            raise StoreError(f"底表行组 {row_group} 分批读取失败：{exc}") from exc
 
 
 # ---------- 工具 ----------
@@ -246,108 +307,20 @@ class VersionView:
                 state.withdrawals[row["alarm_id"]] = row
         return state
 
-    def query_idc(self, target_idc: str) -> Dict[str, Any]:
-        """按机房查询未解除告警，返回告警行与读取记账。"""
-        store = self._store
-        reader = store.reader
-        base_path = store.base_path
+    def query_idc(
+        self,
+        target_idc: str,
+        batch_rows: Optional[int] = None,
+    ) -> Dict[str, Any]:
+        """按机房查询未解除告警，返回告警行与读取记账。
 
-        try:
-            pf = pq.ParquetFile(base_path)
-        except Exception as exc:
-            raise StoreError(f"底表无法打开：{exc}") from exc
+        实现见 :mod:`app.batch_query`：底表按可配置行数分批读、明细按批
+        过滤组装并 spill 到请求专属临时盘、最后按 ``alarm_id`` 全局归并排序。
+        版本视图在构造时（受理时）已固定，查询期间发布新版不影响本结果。
+        """
+        from .batch_query import query_idc_batched
 
-        n_rg = pf.num_row_groups
-        idc_col = pf.schema_arrow.names.index("idc")
-        meta = pf.metadata
-
-        # 1) 只看行组统计值（页脚），判定每个行组的底表机房是否覆盖目标机房
-        matched: List[int] = []
-        pruned: List[int] = []
-        rg_idc: Dict[int, str] = {}
-        for rg in range(n_rg):
-            stats = meta.row_group(rg).column(idc_col).statistics
-            if stats is None or not stats.has_min_max:
-                # 没有统计值则保守读取（本项目写表保证有统计值）
-                matched.append(rg)
-                rg_idc[rg] = "UNKNOWN"
-                continue
-            mn, mx = stats.min, stats.max
-            if mn <= target_idc <= mx:
-                matched.append(rg)
-                rg_idc[rg] = mn if mn == mx else f"{mn}..{mx}"
-                continue
-            pruned.append(rg)
-            rg_idc[rg] = mn if mn == mx else f"{mn}..{mx}"
-        # 2) 装载本版本合并后的增量（小文件，不属于底表行组正文读取）
-        state = self._load_state()
-        index: Dict[str, int] = self.manifest["alarm_index"]
-
-        # 3) 更正后“移入”目标机房、但底表行组已被统计值裁掉的 -> 额外补读
-        extra: Set[int] = set()
-        for alarm_id, corr in state.corrections.items():
-            if corr["new_idc"] != target_idc:
-                continue
-            source_rg = index.get(alarm_id)
-            if source_rg is None:
-                raise StoreError(f"版本清单缺少告警 {alarm_id} 的行组索引")
-            if source_rg not in matched:
-                extra.add(source_rg)
-
-        read_set = sorted(set(matched) | extra)
-        # 统计值原本排除、但因增量移入而补读的行组不算“没读正文”；
-        # stats_pruned 只保留最终确实没有读正文的行组
-        final_pruned = sorted(set(pruned) - extra)
-
-        # 4) 实际读取正文；任何一个行组失败 -> 整次报错，不返回部分结果
-        fetched: Dict[int, pa.Table] = {}
-        for rg in read_set:
-            fetched[rg] = reader.read_row_group(pf, rg)
-
-        # 5) 组装结果：撤警剔除、更正以最后一次为准、移出后不返回旧行
-        alarms: List[Dict[str, Any]] = []
-        for rg in read_set:
-            for row in fetched[rg].to_pylist():
-                alarm_id = row["alarm_id"]
-                if state.is_withdrawn(alarm_id):
-                    continue
-                effective = state.effective_idc(alarm_id, row["idc"])
-                if effective != target_idc:
-                    continue
-                last_corr = state.corrections.get(alarm_id)
-                alarms.append({
-                    "alarm_id": alarm_id,
-                    "idc": effective,
-                    "level": row["level"],
-                    "occurred_at": row["occurred_at"],
-                    "base_idc": row["idc"],
-                    "source_row_group": rg,
-                    "withdrawn": False,
-                    "last_event_seq": last_corr["event_seq"] if last_corr else None,
-                    "last_event_kind": "correction" if last_corr else None,
-                })
-        alarms.sort(key=lambda a: a["alarm_id"])
-
-        def refs(rgs: List[int]) -> List[Dict[str, Any]]:
-            return [
-                _rg_ref(rg, rg_idc[rg], meta.row_group(rg).num_rows)
-                for rg in rgs
-            ]
-
-        return {
-            "idc": target_idc,
-            "version": self.version,
-            "count": len(alarms),
-            "alarms": alarms,
-            "read_report": {
-                "body_read_row_groups": refs(read_set),
-                "stats_pruned_row_groups": refs(final_pruned),
-                "stats_matched_row_groups": refs(matched),
-                "extra_read_row_groups": refs(sorted(extra)),
-                "slow_read_enabled": reader.slow_enabled,
-                "slow_read_seconds": reader.slow_seconds,
-            },
-        }
+        return query_idc_batched(self, target_idc, batch_rows)
 
 
 # ---------- 版本库 ----------

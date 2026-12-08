@@ -85,5 +85,6 @@ def client(store):
     storage_mod.store.root = store.root
     storage_mod.store.reader.clear_failures()
     storage_mod.store.reader.update_slow(False, 1.5)
+    storage_mod.store.reader.reset_query_config()
     with TestClient(app) as c:
         yield c

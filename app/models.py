@@ -45,6 +45,16 @@ class RowGroupRef(BaseModel):
     rows: int
 
 
+class RowBatchRef(BaseModel):
+    """单个底表行组内实际切出的读取批次记账。"""
+
+    row_group: int
+    # 该行组按 batch_rows 切出的 RecordBatch 数
+    batches: int
+    # 这些批次覆盖的底表行数（行组总行数）
+    rows: int
+
+
 class ReadReport(BaseModel):
     # 实际读过正文（数据页）的行组；仅看统计值/页脚的行组不在其中
     body_read_row_groups: List[RowGroupRef]
@@ -56,6 +66,25 @@ class ReadReport(BaseModel):
     extra_read_row_groups: List[RowGroupRef]
     slow_read_enabled: bool
     slow_read_seconds: float
+    # —— 分批读取 + 临时盘归并排序记账（本次优化新增，均可选，兼容旧客户端）——
+    # 本次请求实际使用的每批最大行数（请求参数覆盖 > 环境配置 QUERY_BATCH_ROWS）
+    batch_rows: Optional[int] = None
+    # 所有所需行组合计实际读取的 RecordBatch 数
+    batches_read: Optional[int] = None
+    # 逐行组的批次数 / 行数
+    row_group_batches: List[RowBatchRef] = Field(default_factory=list)
+    # 明细是否经本地临时盘 spill（当前管线恒为 true）
+    spill_enabled: Optional[bool] = None
+    # 写出的有序 run 文件数
+    spill_runs: Optional[int] = None
+    # 写入暂存盘的明细行数（等于最终返回 count）
+    spill_rows: Optional[int] = None
+    # 暂存 run 文件总字节数
+    spill_bytes: Optional[int] = None
+    # 全局排序键
+    external_sort_key: Optional[str] = None
+    # 请求结束时本次临时目录是否已成功清理
+    temp_files_cleaned: Optional[bool] = None
 
 
 class AlarmRow(BaseModel):

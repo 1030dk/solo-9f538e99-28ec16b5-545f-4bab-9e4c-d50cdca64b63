@@ -2,7 +2,9 @@ FROM python:3.11-slim
 
 ENV PYTHONUNBUFFERED=1 \
     PIP_NO_CACHE_DIR=1 \
-    STORE_ROOT=/data/store
+    STORE_ROOT=/data/store \
+    QUERY_BATCH_ROWS=2000 \
+    QUERY_TMP_DIR=/tmp/idc-query-spill
 
 WORKDIR /app
 
